@@ -3,7 +3,6 @@ import functools
 import os
 import sys
 import traceback
-import uuid
 from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
@@ -33,6 +32,7 @@ from db_adaptor import (
     get_total_stats,
     delete_last_payment,
     delete_payment,
+    get_payment,
     update_payment_category,
     get_merchant_category,
     set_merchant_category,
@@ -41,7 +41,7 @@ from db_adaptor import (
     get_last_processed_email_date,
 )
 from mail_worker import YandexMailClient, MailMessage, mail_configured
-from parsers import parse_mail, sender_address, PARSERS
+from parsers import parse_mail, sender_address, PARSERS, CURRENCY
 
 ALLOWED_USER_IDS = [int(x) for x in os.environ["ALLOWED_USER_IDS"].split(",")]
 TOKEN = os.environ["TELEGRAM_TOKEN"]
@@ -54,6 +54,9 @@ BANK_NOTIFY_INDEX = {
     "kplus@kasikornbank.com": 0,
     "admin@krungsri.com": 1,
 }
+# Category new bank payments are logged under until the user changes it
+# (merchants with a remembered category use that instead).
+DEFAULT_MAIL_CATEGORY = os.environ.get("MAIL_DEFAULT_CATEGORY", "Shopping")
 MAIL_POLL_INTERVAL = int(os.environ.get("MAIL_POLL_INTERVAL", "60"))
 MAIL_START_DELAY = int(os.environ.get("MAIL_START_DELAY", "5"))
 # Incremental polls rescan mail since (last processed email date - RESCAN_HOURS),
@@ -209,27 +212,27 @@ async def amount_entered(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # Mail worker: poll Yandex, parse bank emails, log payments via Telegram.
 # ---------------------------------------------------------------------------
 
-# In-memory store of payments awaiting a button press. Keyed by a short token
-# used in callback_data (which is capped at 64 bytes, so we can't embed the
-# Thai merchant names / refs directly). Lost on restart -> stale buttons report
-# "expired", which we handle gracefully.
-PENDING: dict[str, dict] = {}
-
 # The first poll after every process (re)start rescans the entire mailbox to
-# guarantee mail->db consistency (PENDING is in-memory and lost on restart, and
-# the incremental window could miss anything delivered while the bot was down).
+# guarantee mail->db consistency (the incremental window could miss anything
+# delivered while the bot was down).
 # Subsequent polls use the incremental window. Reset per-process.
 _full_scan_pending = True
 
 
-def _inline_categories(token: str) -> InlineKeyboardMarkup:
+def _category_rows(payment_id: int) -> list[list[InlineKeyboardButton]]:
     """Category buttons, 3 per row; callback data references categories by index."""
     names = get_category_names()
     buttons = [
-        InlineKeyboardButton(name, callback_data=f"cat:{token}:{i}")
+        InlineKeyboardButton(name, callback_data=f"pcat:{payment_id}:{i}")
         for i, name in enumerate(names)
     ]
-    rows = split_by_3(buttons)
+    return split_by_3(buttons)
+
+
+def _change_keyboard(payment_id: int) -> InlineKeyboardMarkup:
+    """Pick-a-category keyboard plus an Undo row."""
+    rows = _category_rows(payment_id)
+    rows.append([InlineKeyboardButton("🗑 Undo", callback_data=f"pdel:{payment_id}")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -250,8 +253,11 @@ def _to_utc_naive(dt: datetime | None) -> datetime | None:
     return dt
 
 
-def _fetch_since_blocking(since: datetime | None) -> list[MailMessage]:
-    """Blocking IMAP fetch — must be run in a worker thread. since=None -> all."""
+def _fetch_since(since: datetime | None) -> list[MailMessage]:
+    """IMAP fetch, run directly on the bot's single thread. since=None -> all.
+
+    Blocks the event loop for the duration of the fetch (bounded by the IMAP
+    socket timeout); Telegram updates queue up meanwhile and are handled after."""
     with YandexMailClient() as client:
         return client.fetch_since(since)
 
@@ -277,7 +283,7 @@ async def poll_mail_once(app: Application) -> None:
         _full_scan_pending = False
     else:
         since = _fetch_window_start()
-    mails = await asyncio.to_thread(_fetch_since_blocking, since)
+    mails = _fetch_since(since)
     for mail in mails:  # ascending IMAP order == chronological
         if sender_address(mail) not in PARSERS:
             continue  # only bank senders touch the dedup log
@@ -292,113 +298,102 @@ async def poll_mail_once(app: Application) -> None:
 
 
 async def announce_payment(app: Application, mail: MailMessage, parsed) -> None:
-    """Auto-log a remembered merchant, else prompt the user for a category."""
+    """Log the payment right away and let the user re-categorise it.
+
+    Remembered merchant -> its category (with Change/Undo buttons).
+    Unknown merchant -> DEFAULT_MAIL_CATEGORY, category picker shown at once."""
     sender = sender_address(mail)
     bank = BANK_NAMES.get(sender, sender)
     chat_id = _notify_chat_id(sender)
-    token = uuid.uuid4().hex[:8]
-    entry = {
-        "merchant": parsed.merchant,
-        "amount": parsed.amount,
-        "currency": parsed.currency,
-        "bank": bank,
-    }
-    PENDING[token] = entry
 
     remembered = get_merchant_category(parsed.merchant)
+    category = remembered or DEFAULT_MAIL_CATEGORY
+    payment_id = add_payment(category, parsed.amount, parsed.merchant)
+
+    # Line 0 is the header; callbacks keep it when they edit the message.
     if remembered is not None:
-        payment_id = add_payment(remembered, parsed.amount, parsed.merchant)
-        entry["payment_id"] = payment_id
-        entry["category"] = remembered
         text = (
-            f"✅ Auto-logged\n"
-            f"{bank}: {parsed.merchant}\n"
-            f"{parsed.amount} {parsed.currency} → {remembered}"
+            f"✅ {bank}: {parsed.merchant}\n"
+            f"{parsed.amount} {CURRENCY} → {category}\n"
+            f"Auto-logged (remembered)"
         )
         keyboard = InlineKeyboardMarkup([[
-            InlineKeyboardButton("✏️ Change", callback_data=f"chg:{token}"),
-            InlineKeyboardButton("🗑 Undo", callback_data=f"undo:{token}"),
+            InlineKeyboardButton("✏️ Change", callback_data=f"pchg:{payment_id}"),
+            InlineKeyboardButton("🗑 Undo", callback_data=f"pdel:{payment_id}"),
         ]])
     else:
         text = (
-            f"💳 New payment\n"
-            f"{bank}: {parsed.merchant}\n"
-            f"{parsed.amount} {parsed.currency}\n"
-            f"Choose category:"
+            f"💳 {bank}: {parsed.merchant}\n"
+            f"{parsed.amount} {CURRENCY} → {category}\n"
+            f"Logged as {category}. Change category?"
         )
-        keyboard = _inline_categories(token)
+        keyboard = _change_keyboard(payment_id)
 
     await app.bot.send_message(chat_id, text, reply_markup=keyboard)
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Buttons under mail payment messages.
+
+    State lives in the DB (callback data carries the payment id), so buttons
+    keep working across bot restarts. Data: pcat:<id>:<cat idx>, prem:<id>:<0|1>,
+    pchg:<id>, pdel:<id>."""
     query = update.callback_query
     await query.answer()
     if context._user_id not in ALLOWED_USER_IDS:
         return
 
-    action, _, rest = query.data.partition(":")
-    token = rest.split(":")[0]
-    entry = PENDING.get(token)
-    if entry is None:
-        await query.edit_message_text("This action expired (bot restarted).")
+    action, *args = query.data.split(":")
+    if action not in ("pcat", "prem", "pchg", "pdel"):
+        # Buttons from older bot versions (in-memory tokens).
+        await query.edit_message_text("This button is outdated.")
         return
 
-    if action == "cat":
-        category = get_category_names()[int(rest.split(":")[1])]
-        if "payment_id" in entry:
-            # Re-categorising an already-logged payment (came from "Change").
-            update_payment_category(entry["payment_id"], category)
-            set_merchant_category(entry["merchant"], category)
-            entry["category"] = category
-            await query.edit_message_text(
-                f"✏️ {entry['bank']}: {entry['merchant']}\n"
-                f"{entry['amount']} {entry['currency']} → {category}\n"
-                f"(remembered for next time)"
-            )
-        else:
-            # First categorisation of a new payment: log it, then offer to remember.
-            entry["payment_id"] = add_payment(category, entry["amount"], entry["merchant"])
-            entry["category"] = category
-            keyboard = InlineKeyboardMarkup([[
-                InlineKeyboardButton("⭐ Always", callback_data=f"rem:{token}:1"),
-                InlineKeyboardButton("Just once", callback_data=f"rem:{token}:0"),
-            ]])
-            await query.edit_message_text(
-                f"Logged: {entry['bank']}: {entry['merchant']}\n"
-                f"{entry['amount']} {entry['currency']} → {category}\n\n"
-                f"Remember {entry['merchant']} as {category}?",
-                reply_markup=keyboard,
-            )
+    lines = (query.message.text or "").splitlines()
+    header = lines[0] if lines else ""
+    payment = get_payment(int(args[0]))
+    if payment is None:
+        await query.edit_message_text(f"{header}\nPayment no longer exists.")
+        return
+    payment_id, merchant, amount = payment.id, payment.comment, payment.sum
 
-    elif action == "rem":
-        remember = rest.split(":")[1] == "1"
-        if remember:
-            set_merchant_category(entry["merchant"], entry["category"])
-            note = f"⭐ Will auto-log to {entry['category']} next time."
+    if action == "pcat":
+        category = get_category_names()[int(args[1])]
+        update_payment_category(payment_id, category)
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("⭐ Always", callback_data=f"prem:{payment_id}:1"),
+            InlineKeyboardButton("Just once", callback_data=f"prem:{payment_id}:0"),
+        ]])
+        await query.edit_message_text(
+            f"{header}\n{amount} {CURRENCY} → {category}\n\n"
+            f"Remember {merchant} as {category}?",
+            reply_markup=keyboard,
+        )
+
+    elif action == "prem":
+        category = payment.category_name
+        if args[1] == "1" and merchant:
+            set_merchant_category(merchant, category)
+            note = f"⭐ Will auto-log to {category} next time."
         else:
             note = "OK, just this once."
         await query.edit_message_text(
-            f"{entry['bank']}: {entry['merchant']}\n"
-            f"{entry['amount']} {entry['currency']} → {entry['category']}\n{note}"
-        )
-        PENDING.pop(token, None)
-
-    elif action == "chg":
-        await query.edit_message_text(
-            f"{entry['bank']}: {entry['merchant']}\n"
-            f"{entry['amount']} {entry['currency']}\nChoose new category:",
-            reply_markup=_inline_categories(token),
+            f"{header}\n{amount} {CURRENCY} → {category}\n{note}",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("✏️ Change", callback_data=f"pchg:{payment_id}"),
+            ]]),
         )
 
-    elif action == "undo":
-        if "payment_id" in entry:
-            delete_payment(entry["payment_id"])
+    elif action == "pchg":
         await query.edit_message_text(
-            f"🗑 Undone: {entry['bank']}: {entry['merchant']} "
-            f"{entry['amount']} {entry['currency']}"
+            f"{header}\n{amount} {CURRENCY} → {payment.category_name}\n"
+            f"Choose new category:",
+            reply_markup=_change_keyboard(payment_id),
         )
-        PENDING.pop(token, None)
+
+    elif action == "pdel":
+        delete_payment(payment_id)
+        await query.edit_message_text(f"🗑 Undone: {header}\n{amount} {CURRENCY}")
 
 
 async def mail_loop(app: Application) -> None:
@@ -413,6 +408,9 @@ async def mail_loop(app: Application) -> None:
 
 async def post_init(app: Application) -> None:
     if mail_configured():
+        if DEFAULT_MAIL_CATEGORY not in get_category_names():
+            print(f"WARNING: MAIL_DEFAULT_CATEGORY {DEFAULT_MAIL_CATEGORY!r} is not a known category.",
+                  file=sys.stderr)
         app.create_task(mail_loop(app))
         print("Mail worker started.", file=sys.stderr)
     else:

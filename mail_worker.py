@@ -13,6 +13,9 @@ load_dotenv()
 
 IMAP_HOST = os.environ.get("YANDEX_IMAP_HOST", "imap.yandex.com")
 IMAP_PORT = int(os.environ.get("YANDEX_IMAP_PORT", "993"))
+# Socket timeout (secs) for IMAP. The bot polls mail on its event loop thread,
+# so a hung connection must fail fast instead of freezing the bot.
+IMAP_TIMEOUT = float(os.environ.get("YANDEX_IMAP_TIMEOUT", "20"))
 # Read lazily (via .get) so importing this module doesn't require creds — the
 # bot can run without the mail worker. connect() validates they're present.
 YANDEX_EMAIL = os.environ.get("YANDEX_EMAIL", "")
@@ -113,7 +116,7 @@ class YandexMailClient:
     def connect(self) -> None:
         if not (self.email_addr and self.password):
             raise RuntimeError("YANDEX_EMAIL / YANDEX_APP_PASSWORD not configured")
-        self.conn = imaplib.IMAP4_SSL(self.host, self.port)
+        self.conn = imaplib.IMAP4_SSL(self.host, self.port, timeout=IMAP_TIMEOUT)
         self.conn.login(self.email_addr, self.password)
 
     def close(self) -> None:

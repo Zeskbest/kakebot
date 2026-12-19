@@ -22,7 +22,11 @@ python mail_worker.py 10
 The optional mail worker starts automatically when `YANDEX_EMAIL` /
 `YANDEX_APP_PASSWORD` are set (IMAP host defaults to `imap.yandex.com`, override
 via `YANDEX_IMAP_HOST`). Without them the bot runs normally, worker disabled.
-Poll cadence via `MAIL_POLL_INTERVAL` (secs, default 60).
+Poll cadence via `MAIL_POLL_INTERVAL` (secs, default 60). New bank payments are
+logged immediately under `MAIL_DEFAULT_CATEGORY` (default `Shopping`, or the
+merchant's remembered category) and the Telegram message offers category buttons
+to change it. Everything runs on one thread: the IMAP fetch is a blocking call on
+the event loop, bounded by `YANDEX_IMAP_TIMEOUT` (secs, default 20).
 
 ## Dependencies
 
@@ -32,9 +36,9 @@ Install with `pip install -r requirements.txt`. Key deps: `python-telegram-bot` 
 
 Five-file structure with clear separation:
 
-- **tg_stuff.py** — Telegram bot handlers and conversation state machine. Entry point. Uses `python-telegram-bot` async framework. Commands: `/menu` (start expense flow), `/help` (category descriptions), `/total` (spending stats), `/undo` (delete last payment). Also hosts the mail worker: a background asyncio poll loop (started in `post_init`) plus the inline-keyboard `CallbackQueryHandler` for categorising emailed payments.
+- **tg_stuff.py** — Telegram bot handlers and conversation state machine. Entry point. Uses `python-telegram-bot` async framework. Commands: `/menu` (start expense flow), `/help` (category descriptions), `/total` (spending stats), `/undo` (delete last payment). Also hosts the mail worker: a background asyncio poll loop (started in `post_init`) plus the inline-keyboard `CallbackQueryHandler` for re-categorising emailed payments (callback data carries the payment id, so buttons survive restarts).
 - **db.py** — SQLAlchemy ORM models and database initialization. Tables: `category` (8 predefined categories with Russian descriptions), `payment` (expense records with integer amounts), `merchant_category` (remembered merchant→category for auto-logging), `processed_email` (dedup log). Running `db.py` directly **drops** and recreates the schema and seeds categories.
-- **db_adaptor.py** — Database query layer. Functions for adding/undoing/recategorising payments, fetching stats, merchant-memory lookups, and email dedup.
+- **db_adaptor.py** — Database query layer. Functions for adding/fetching/undoing/recategorising payments, fetching stats, merchant-memory lookups, and email dedup.
 - **mail_worker.py** — Yandex IMAP client (`YandexMailClient`, stdlib `imaplib`/`email`) returning `MailMessage` objects. Run directly for a debug dump.
 - **parsers.py** — Per-bank regex parsers (`parse_mail`, sender→parser `PARSERS` registry) turning a bank email into a `ParsedPayment` (amount rounded to int THB, merchant, kind, ref). Currently supports K PLUS/Kasikornbank (plain text) and Krungsri (HTML).
 
