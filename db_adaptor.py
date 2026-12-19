@@ -30,6 +30,15 @@ def delete_payment(payment_id: int) -> bool:
     return res.rowcount > 0
 
 
+def get_payment(payment_id: int):
+    """Row (id, category_name, sum, comment) or None if it was deleted."""
+    with engine.begin() as conn:
+        return conn.execute(
+            sa.select(Payment.id, Payment.category_name, Payment.sum, Payment.comment)
+            .where(Payment.id == payment_id)
+        ).first()
+
+
 def update_payment_category(payment_id: int, category_name: str) -> None:
     with engine.begin() as conn:
         conn.execute(
